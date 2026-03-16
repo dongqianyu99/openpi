@@ -82,8 +82,20 @@ class PaliGemmaWithExpertModel(nn.Module):
             if any(selector in name for selector in params_to_keep_float32):
                 param.data = param.data.to(dtype=torch.float32)
 
-    def embed_image(self, image: torch.Tensor):
-        return self.paligemma.model.get_image_features(image)
+    def embed_image(self, image: torch.Tensor, *, interpolate_pos_encoding: bool = False):
+        if not interpolate_pos_encoding:
+            return self.paligemma.model.get_image_features(image)
+        try:
+            return self.paligemma.model.get_image_features(image, interpolate_pos_encoding=True)
+        except TypeError as exc:
+            # Backward-compatibility with older patched transformers code where
+            # PaliGemmaModel.get_image_features does not accept this kwarg.
+            if "interpolate_pos_encoding" in str(exc):
+                # Manually reproduce get_image_features with interpolation enabled.
+                image_outputs = self.paligemma.model.vision_tower(image, interpolate_pos_encoding=True)
+                selected_image_feature = image_outputs.last_hidden_state
+                return self.paligemma.model.multi_modal_projector(selected_image_feature)
+            raise
 
     def embed_language_tokens(self, tokens: torch.Tensor):
         return self.paligemma.language_model.embed_tokens(tokens)

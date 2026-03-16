@@ -86,6 +86,10 @@ class PI0Pytorch(nn.Module):
         super().__init__()
         self.config = config
         self.pi05 = config.pi05
+        self.image_resolution: tuple[int, int] = _preprocessing.IMAGE_RESOLUTION
+        self.interpolate_pos_encoding: bool = False
+        self.max_vision_tokens_total: int | None = None
+        self.max_vision_tokens_per_image: int | None = None
 
         paligemma_config = _gemma.get_config(config.paligemma_variant)
         action_expert_config = _gemma.get_config(config.action_expert_variant)
@@ -122,6 +126,37 @@ class PI0Pytorch(nn.Module):
                 raise ValueError(msg)
         except ImportError:
             raise ValueError(msg) from None
+
+    def set_vision_token_limit(self, *, total: int | None = None, per_image: int | None = None):
+        """Set optional caps for vision tokens added to the LLM prefix."""
+        if total is not None and total < 0:
+            raise ValueError(f"total must be >= 0, got {total}")
+        if per_image is not None and per_image < 0:
+            raise ValueError(f"per_image must be >= 0, got {per_image}")
+        self.max_vision_tokens_total = total
+        self.max_vision_tokens_per_image = per_image
+
+    def clear_vision_token_limit(self):
+        """Remove any vision token caps."""
+        self.max_vision_tokens_total = None
+        self.max_vision_tokens_per_image = None
+
+    def set_image_resolution(
+        self, height: int, width: int, *, interpolate_pos_encoding: bool | None = None
+    ):
+        """Set image resolution used by model-side preprocessing."""
+        if height <= 0 or width <= 0:
+            raise ValueError(f"height and width must be > 0, got {(height, width)}")
+        self.image_resolution = (height, width)
+        if interpolate_pos_encoding is None:
+            self.interpolate_pos_encoding = self.image_resolution != _preprocessing.IMAGE_RESOLUTION
+        else:
+            self.interpolate_pos_encoding = interpolate_pos_encoding
+
+    def reset_image_resolution(self):
+        """Reset model-side image resolution to default."""
+        self.image_resolution = _preprocessing.IMAGE_RESOLUTION
+        self.interpolate_pos_encoding = False
 
     def gradient_checkpointing_enable(self):
         """Enable gradient checkpointing for memory optimization."""
@@ -160,7 +195,9 @@ class PI0Pytorch(nn.Module):
 
     def _preprocess_observation(self, observation, *, train=True):
         """Helper method to preprocess observation."""
-        observation = _preprocessing.preprocess_observation_pytorch(observation, train=train)
+        observation = _preprocessing.preprocess_observation_pytorch(
+            observation, train=train, image_resolution=self.image_resolution
+        )
         return (
             list(observation.images.values()),
             list(observation.image_masks.values()),
@@ -183,9 +220,7 @@ class PI0Pytorch(nn.Module):
         time = time_beta * 0.999 + 0.001
         return time.to(dtype=torch.float32, device=device)
 
-    def embed_prefix(
-        self, images, img_masks, lang_tokens, lang_masks
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def embed_prefix(self, images, img_masks, lang_tokens, lang_masks) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Embed images with SigLIP and language tokens with embedding layer to prepare
         for PaliGemma transformer processing.
         """
@@ -194,14 +229,27 @@ class PI0Pytorch(nn.Module):
         att_masks = []
 
         # Process images
+        remaining_total = self.max_vision_tokens_total
         for img, img_mask in zip(images, img_masks, strict=True):
 
             def image_embed_func(img):
-                return self.paligemma_with_expert.embed_image(img)
+                return self.paligemma_with_expert.embed_image(
+                    img, interpolate_pos_encoding=self.interpolate_pos_encoding
+                )
 
             img_emb = self._apply_checkpoint(image_embed_func, img)
 
             bsize, num_img_embs = img_emb.shape[:2]
+            keep_tokens = num_img_embs
+            if self.max_vision_tokens_per_image is not None:
+                keep_tokens = min(keep_tokens, self.max_vision_tokens_per_image)
+            if remaining_total is not None:
+                keep_tokens = min(keep_tokens, max(remaining_total, 0))
+                remaining_total -= keep_tokens
+
+            if keep_tokens != num_img_embs:
+                img_emb = img_emb[:, :keep_tokens]
+                num_img_embs = keep_tokens
 
             embs.append(img_emb)
             pad_masks.append(img_mask[:, None].expand(bsize, num_img_embs))

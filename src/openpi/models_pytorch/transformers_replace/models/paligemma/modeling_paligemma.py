@@ -229,7 +229,7 @@ class PaliGemmaModel(PaliGemmaPreTrainedModel):
 
         return causal_mask
 
-    def get_image_features(self, pixel_values: torch.FloatTensor):
+    def get_image_features(self, pixel_values: torch.FloatTensor, *, interpolate_pos_encoding: bool = False):
         """
         Obtains image last hidden states from the vision tower and apply multimodal projection.
 
@@ -239,7 +239,7 @@ class PaliGemmaModel(PaliGemmaPreTrainedModel):
         Returns:
             image_features (`torch.Tensor`): Image feature tensor of shape `(num_images, image_length, embed_dim)`).
         """
-        image_outputs = self.vision_tower(pixel_values)
+        image_outputs = self.vision_tower(pixel_values, interpolate_pos_encoding=interpolate_pos_encoding)
         selected_image_feature = image_outputs.last_hidden_state
         image_features = self.multi_modal_projector(selected_image_feature)
         return image_features
@@ -410,8 +410,8 @@ class PaliGemmaForConditionalGeneration(PaliGemmaPreTrainedModel, GenerationMixi
     def get_decoder(self):
         return self.model.get_decoder()
 
-    def get_image_features(self, pixel_values):
-        return self.model.get_image_features(pixel_values)
+    def get_image_features(self, pixel_values, *, interpolate_pos_encoding: bool = False):
+        return self.model.get_image_features(pixel_values, interpolate_pos_encoding=interpolate_pos_encoding)
 
     # Make modules available throught conditional class for BC
     @property

@@ -17,6 +17,30 @@ IMAGE_KEYS = (
 IMAGE_RESOLUTION = (224, 224)
 
 
+def _as_bhwc(image: torch.Tensor, *, key: str) -> tuple[torch.Tensor, bool]:
+    """Convert image tensor to [B, H, W, C]. Returns (image_bhwc, input_was_channels_first)."""
+    if image.is_sparse:
+        image = image.to_dense()
+
+    # 4D batched image.
+    if image.ndim == 4:
+        if image.shape[-1] == 3:  # [B, H, W, C]
+            return image, False
+        if image.shape[1] == 3:  # [B, C, H, W]
+            return image.permute(0, 2, 3, 1), True
+        raise ValueError(f"Unsupported 4D image shape for key '{key}': {tuple(image.shape)}")
+
+    # 3D single image; promote to batch size 1.
+    if image.ndim == 3:
+        if image.shape[-1] == 3:  # [H, W, C]
+            return image.unsqueeze(0), False
+        if image.shape[0] == 3:  # [C, H, W]
+            return image.permute(1, 2, 0).unsqueeze(0), True
+        raise ValueError(f"Unsupported 3D image shape for key '{key}': {tuple(image.shape)}")
+
+    raise ValueError(f"Unsupported image rank for key '{key}': ndim={image.ndim}, shape={tuple(image.shape)}")
+
+
 def preprocess_observation_pytorch(
     observation,
     *,
@@ -37,13 +61,7 @@ def preprocess_observation_pytorch(
     for key in image_keys:
         image = observation.images[key]
 
-        # TODO: This is a hack to handle both [B, C, H, W] and [B, H, W, C] formats
-        # Handle both [B, C, H, W] and [B, H, W, C] formats
-        is_channels_first = image.shape[1] == 3  # Check if channels are in dimension 1
-
-        if is_channels_first:
-            # Convert [B, C, H, W] to [B, H, W, C] for processing
-            image = image.permute(0, 2, 3, 1)
+        image, input_was_channels_first = _as_bhwc(image, key=key)
 
         if image.shape[1:3] != image_resolution:
             logger.info(f"Resizing image {key} from {image.shape[1:3]} to {image_resolution}")
@@ -141,8 +159,10 @@ def preprocess_observation_pytorch(
             # Back to [-1, 1]
             image = image * 2.0 - 1.0
 
-        # Convert back to [B, C, H, W] format if it was originally channels-first
-        if is_channels_first:
+        # Convert back to [B, C, H, W] format if the input was channels-first.
+        if input_was_channels_first:
+            if image.ndim == 3:
+                image = image.unsqueeze(0)
             image = image.permute(0, 3, 1, 2)  # [B, H, W, C] -> [B, C, H, W]
 
         out_images[key] = image
